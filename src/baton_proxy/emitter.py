@@ -399,6 +399,16 @@ class Emitter:
                 "friction is bucketed by."
             )
 
+    def flush_soon(self) -> None:
+        """Ask the sink to start sending what it holds, for a shutdown that may
+        not get as far as ``stop()``."""
+        sink = self._sink
+        if sink is not None:
+            try:
+                sink.flush_soon()
+            except Exception:  # noqa: BLE001 — fail-open, like delivery
+                logger.warning("baton-proxy: starting a flush failed", exc_info=True)
+
     def stop(self, timeout: float = 2.0) -> None:
         if self._thread is None:
             return

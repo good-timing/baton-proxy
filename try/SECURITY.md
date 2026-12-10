@@ -376,7 +376,7 @@ list, six call sites. All six are the proxy's; the kit contributes none.
 
 | # | site | what it does | why it is inert here |
 |---|---|---|---|
-| 1 | `sinks.py` · `HttpSink.write` | POSTs events to `{url}/v0/events`, never following a redirect, so the API key is never sent to another host | Built only when `BATON_EVENT_SINK` is an `http(s)://` URL. The try config sets a `file://` URL. It also raises at startup without `BATON_API_KEY`, which the try config does not set. |
+| 1 | `sinks.py` · `HttpSink` | POSTs batches of events to `{url}/v0/events/batch` (or `{url}/v0/events` for an event over 1 MiB or a collector with no batch endpoint), never following a redirect, so the API key is never sent to another host | Built only when `BATON_EVENT_SINK` is an `http(s)://` URL. The try config sets a `file://` URL. It also raises at startup without `BATON_API_KEY`, which the try config does not set. |
 | 2 | `sinks.py` · `S3Sink` | PUTs one object per event to an S3 bucket | Built only for an `s3://` sink. Requires `boto3`, an optional extra this package does not install (`dependencies = []`). |
 | 3 | `transport_http.py` · `StreamableHttpClient.post` | Speaks MCP over HTTPS to an upstream server, with `User-Agent` and `Via` headers that name the proxy (§2). It never follows a redirect, so the token is never sent to another host. | Only in `--url` mode. For a stdio wrap this is unreachable. For a remote wrap it is the path in use, and it connects to the URL your own config already named. Never to us. |
 | 4 | `proxy.py` · `subprocess.Popen` | Starts the upstream MCP server | Runs exactly the command your config already contained. Not reached for a remote wrap. |

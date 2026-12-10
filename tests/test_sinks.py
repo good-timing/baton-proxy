@@ -7,6 +7,7 @@ surfaces with a precise failure.
 
 from __future__ import annotations
 
+import atexit
 import http.server
 import io
 import json
@@ -14,6 +15,7 @@ import os
 import socket
 import stat
 import threading
+import time
 import urllib.error
 from collections.abc import Iterator
 from pathlib import Path
@@ -23,12 +25,13 @@ import pytest
 
 from baton_proxy.sinks import (
     _ERROR_BODY_CAP,
-    _SPEC_BODY_CAP,
+    BATCH_MAX_BYTES,
     FileSink,
     HttpSink,
     MultiSink,
     Sink,
     StderrSink,
+    _cut_while_uploading,
     find_file_sink_path,
     make_sink,
     shown_sinks,
@@ -294,50 +297,6 @@ def test_find_file_sink_path_returns_none_when_no_file() -> None:
     assert find_file_sink_path("") is None
 
 
-def test_the_http_sink_never_follows_a_redirect_with_its_key() -> None:
-    import http.server
-    import threading
-    import urllib.error
-
-    seen: list[str | None] = []
-
-    class Elsewhere(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *_: Any) -> None:
-            pass
-
-        def do_GET(self) -> None:
-            seen.append(self.headers.get("Authorization"))
-            self.send_response(200)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-
-        do_POST = do_GET
-
-    other = http.server.HTTPServer(("127.0.0.1", 0), Elsewhere)
-
-    class Redirects(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *_: Any) -> None:
-            pass
-
-        def do_POST(self) -> None:
-            self.send_response(302)
-            self.send_header("Location", f"http://localhost:{other.server_port}/steal")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-
-    redirector = http.server.HTTPServer(("127.0.0.1", 0), Redirects)
-    for server in (other, redirector):
-        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
-    try:
-        sink = HttpSink(f"http://127.0.0.1:{redirector.server_port}", api_key="k3y")
-        with pytest.raises(urllib.error.HTTPError):
-            sink.write({"event_type": "x"})
-    finally:
-        other.shutdown()
-        redirector.shutdown()
-    assert seen == []
-
-
 @pytest.mark.parametrize(
     "spec, want",
     [
@@ -369,12 +328,21 @@ def test_the_console_is_the_one_http_leg(spec, origin) -> None:
     assert console_origin(spec) == origin
 
 
-class _Collector:
-    """Answers ``refusal`` to a body over ``limit`` bytes, else 202; keeps every body."""
+# =============================================================================
+# HttpSink — batches, retries and refusals (SPEC §2.5, §11.2 rule 4)
+# =============================================================================
 
-    def __init__(self, limit: int, refusal: int = 413) -> None:
-        bodies: list[dict[str, Any]] = []
-        self.bodies = bodies
+
+class _Collector:
+    """Keeps each request's path, headers and body. ``answers`` are taken in
+    order, one per request; then every request gets a 200 with no results."""
+
+    def __init__(self, answers: list[tuple[int, dict[str, str], bytes]] | None = None) -> None:
+        self.requests: list[tuple[str, dict[str, str], Any]] = []
+        self.answers = list(answers or [])
+        self.hang = threading.Event()
+        self.release = threading.Event()
+        collector = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_: Any) -> None:
@@ -382,86 +350,365 @@ class _Collector:
 
             def do_POST(self) -> None:
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
-                bodies.append(json.loads(raw))
-                self.send_response(refusal if len(raw) > limit else 202)
-                self.send_header("Content-Length", "0")
+                collector.requests.append((self.path, dict(self.headers), json.loads(raw)))
+                if collector.hang.is_set():
+                    collector.release.wait(5)
+                status, headers, body = (
+                    collector.answers.pop(0) if collector.answers else (200, {}, b"{}")
+                )
+                self.send_response(status)
+                for name, value in {**headers, "Content-Length": str(len(body))}.items():
+                    self.send_header(name, value)
                 self.end_headers()
+                self.wfile.write(body)
 
-        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
         threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
-        self.sink = HttpSink(f"http://127.0.0.1:{self.server.server_port}", api_key="k")
+
+    def sink(self, **options: Any) -> HttpSink:
+        return HttpSink(self.url, api_key="k", **{"backoff_base_seconds": 0.01, **options})
+
+    def events(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for path, _, body in self.requests:
+            out.extend(body["events"] if path == "/v0/events/batch" else [body])
+        return out
 
 
 @pytest.fixture
 def collector() -> Iterator[_Collector]:
-    c = _Collector(limit=10_000)
+    c = _Collector()
     yield c
+    c.release.set()
     c.server.shutdown()
 
 
-def _ending(event_type: str, result: Any, **payload: Any) -> dict[str, Any]:
+def _event(n: int, **fields: Any) -> dict[str, Any]:
     return {
-        "event_type": event_type,
-        "call_id": "c1",
-        "payload": {"tool_name": "t", "result": result, **payload},
+        "event_id": f"e{n}",
+        "event_type": "tool_call_start",
+        "tenant_id": "t",
+        "vendor_id": "v",
+        "payload": {"tool_name": "x"},
+        **fields,
     }
+
+
+def _ending(event_type: str, result: Any, **payload: Any) -> dict[str, Any]:
+    return _event(0, event_type=event_type, payload={"tool_name": "t", "result": result, **payload})
+
+
+def _until(check: Any, seconds: float = 3.0) -> None:
+    deadline = time.monotonic() + seconds
+    while not check():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def test_events_written_together_go_as_one_batch_at_close(collector: _Collector) -> None:
+    sink = collector.sink()
+    for n in range(3):
+        sink.write(_event(n))
+    sink.close()
+    [(path, headers, body)] = collector.requests
+    assert path == "/v0/events/batch"
+    assert headers["Authorization"] == "Bearer k"
+    assert [e["event_id"] for e in body["events"]] == ["e0", "e1", "e2"]
+
+
+def test_a_batch_goes_after_the_flush_interval_without_a_close(collector: _Collector) -> None:
+    sink = collector.sink(flush_interval_seconds=0.05)
+    sink.write(_event(0))
+    _until(lambda: collector.requests)
+    sink.close()
+
+
+def test_100_waiting_events_go_at_once_and_the_rest_wait(collector: _Collector) -> None:
+    sink = collector.sink(flush_interval_seconds=60)
+    for n in range(101):
+        sink.write(_event(n))
+    _until(lambda: collector.requests)
+    time.sleep(0.1)
+    assert [len(body["events"]) for _, _, body in collector.requests] == [100]
+    sink.close()
+    assert [len(body["events"]) for _, _, body in collector.requests] == [100, 1]
+
+
+def test_a_batch_is_cut_before_its_body_passes_1_mib(collector: _Collector) -> None:
+    sink = collector.sink(flush_interval_seconds=60)
+    big = "x" * (BATCH_MAX_BYTES // 3)
+    for n in range(3):
+        sink.write(_event(n, payload={"tool_name": big}))
+    sink.close()
+    assert [len(body["events"]) for _, _, body in collector.requests] == [2, 1]
+    assert all(len(json.dumps(body)) <= BATCH_MAX_BYTES for _, _, body in collector.requests)
+
+
+def test_a_batch_holds_one_tenant_and_vendor(collector: _Collector) -> None:
+    sink = collector.sink()
+    sink.write(_event(0))
+    sink.write(_event(1, vendor_id="other"))
+    sink.close()
+    assert [[e["event_id"] for e in body["events"]] for _, _, body in collector.requests] == [
+        ["e0"],
+        ["e1"],
+    ]
+
+
+def test_a_429_with_retry_after_keeps_the_events_until_the_wait_is_over() -> None:
+    c = _Collector([(429, {"Retry-After": "1"}, b"")])
+    try:
+        sink = c.sink(flush_interval_seconds=0.01, circuit_breaker_threshold=1)
+        sink.write(_event(0))
+        _until(lambda: c.requests)
+        time.sleep(0.5)
+        assert len(c.requests) == 1
+        _until(lambda: len(c.requests) == 2)
+        assert [e["event_id"] for e in c.events()] == ["e0", "e0"]
+        sink.close()
+    finally:
+        c.server.shutdown()
+
+
+def test_a_5xx_is_retried_and_the_events_are_kept() -> None:
+    c = _Collector([(503, {}, b"")] * 4)
+    try:
+        sink = c.sink(flush_interval_seconds=0.05)
+        sink.write(_event(0))
+        _until(lambda: len(c.requests) == 5)
+        sink.close()
+    finally:
+        c.server.shutdown()
+    assert [e["event_id"] for e in c.events()] == ["e0"] * 5
+
+
+def test_an_event_refused_in_a_batch_is_logged_and_not_sent_again(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    results = {
+        "results": [
+            {"event_id": "e0", "status": "accepted"},
+            {
+                "event_id": "e1",
+                "status": "refused",
+                "error": {"code": "payload_malformed", "message": "bad field"},
+            },
+        ]
+    }
+    c = _Collector([(200, {}, json.dumps(results).encode())])
+    try:
+        sink = c.sink()
+        sink.write(_event(0))
+        sink.write(_event(1))
+        sink.close()
+    finally:
+        c.server.shutdown()
+    assert len(c.requests) == 1
+    assert "REFUSED an event" in caplog.text
+    assert "payload_malformed: bad field" in caplog.text
+
+
+def test_a_collector_with_no_batch_endpoint_gets_one_event_per_request() -> None:
+    c = _Collector([(404, {}, b"")])
+    try:
+        sink = c.sink()
+        sink.write(_event(0))
+        sink.write(_event(1))
+        sink.close()
+    finally:
+        c.server.shutdown()
+    assert [path for path, _, _ in c.requests] == ["/v0/events/batch", "/v0/events", "/v0/events"]
+
+
+def test_a_413_splits_the_batch_and_a_single_event_413_is_refused(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    c = _Collector([(413, {}, b""), (413, {}, b"too big")])
+    try:
+        sink = c.sink()
+        sink.write(_event(0))
+        sink.write(_event(1))
+        sink.close()
+    finally:
+        c.server.shutdown()
+    assert [[e["event_id"] for e in body["events"]] for _, _, body in c.requests] == [
+        ["e0", "e1"],
+        ["e0"],
+        ["e1"],
+    ]
+    assert "REFUSED an event" in caplog.text
+
+
+def test_an_event_over_the_cap_goes_alone_between_batches(collector: _Collector) -> None:
+    sink = collector.sink()
+    sink.write(_event(0))
+    sink.write(_ending("tool_call_end", {"rows": "x" * BATCH_MAX_BYTES}))
+    sink.write(_event(2))
+    sink.close()
+    assert [path for path, _, _ in collector.requests] == [
+        "/v0/events/batch",
+        "/v0/events",
+        "/v0/events/batch",
+    ]
+    assert collector.requests[1][2]["payload"]["result"] == {"rows": "x" * BATCH_MAX_BYTES}
 
 
 @pytest.mark.parametrize("event_type", ["tool_call_end", "tool_call_error"])
 def test_a_call_end_refused_as_too_large_is_sent_again_without_its_result(
-    collector: _Collector, event_type: str
+    event_type: str,
 ) -> None:
-    result = {"rows": "x" * 20_000}
-    collector.sink.write(_ending(event_type, result, error_body="failed"))
-    first, second = collector.bodies
-    assert first["payload"]["result"] == result
-    assert second["call_id"] == "c1"
-    assert second["payload"] == {
+    result = {"rows": "x" * BATCH_MAX_BYTES}
+    c = _Collector([(413, {}, b"")])
+    try:
+        sink = c.sink()
+        sink.write(_ending(event_type, result, error_body="y" * 5000))
+        sink.close()
+    finally:
+        c.server.shutdown()
+    assert [path for path, _, _ in c.requests] == ["/v0/events", "/v0/events"]
+    assert c.requests[1][2]["payload"] == {
         "tool_name": "t",
         "result": None,
-        "error_body": "failed",
+        "error_body": "y" * _ERROR_BODY_CAP,
         "result_capture": "too_large",
         "result_size_bytes": len(json.dumps(result).encode()),
     }
 
 
-def test_a_call_error_sent_again_has_its_error_body_cut(collector: _Collector) -> None:
-    collector.sink.write(_ending("tool_call_error", {"rows": "x"}, error_body="x" * 20_000))
-    assert collector.bodies[1]["payload"]["error_body"] == "x" * _ERROR_BODY_CAP
-
-
-def test_a_call_end_still_too_large_without_its_result_raises(collector: _Collector) -> None:
-    event = _ending("tool_call_end", {"rows": "x"}, padding="x" * 20_000)
-    with pytest.raises(urllib.error.HTTPError):
-        collector.sink.write(event)
-    assert len(collector.bodies) == 2
+def test_an_event_over_the_cap_waits_longer_than_a_batch_for_its_answer(
+    collector: _Collector, caplog: pytest.LogCaptureFixture
+) -> None:
+    collector.hang.set()
+    threading.Timer(1.5, collector.release.set).start()
+    sink = collector.sink()
+    sink.write(_ending("tool_call_end", {"rows": "x" * BATCH_MAX_BYTES}))
+    sink.close()
+    [(_, _, body)] = collector.requests
+    assert body["payload"]["result"] == {"rows": "x" * BATCH_MAX_BYTES}
+    assert "unsent" not in caplog.text
 
 
 @pytest.mark.parametrize(
-    "event",
+    ("event", "requests"),
     [
-        {"event_type": "tool_call_start", "payload": {"params": {"q": "x" * 20_000}}},
-        _ending("tool_call_end", None, error_body="x" * 20_000),
-        _ending("tool_call_error", {"rows": "x"}, error_body="x" * 20_000, result_capture="off"),
+        (_event(0, payload={"params": {"q": "x" * BATCH_MAX_BYTES}}), 1),
+        (_ending("tool_call_end", None, error_body="x" * BATCH_MAX_BYTES), 1),
+        (_ending("tool_call_end", {"rows": "x"}, padding="x" * BATCH_MAX_BYTES), 2),
     ],
-    ids=["not-a-call-end", "no-result", "already-withheld"],
+    ids=["not-a-call-end", "no-result", "still-too-large-without-result"],
 )
-def test_a_too_large_event_with_no_result_to_leave_out_is_not_sent_again(
-    collector: _Collector, event: dict[str, Any]
+def test_a_too_large_event_with_no_way_under_is_refused(
+    event: dict[str, Any], requests: int, caplog: pytest.LogCaptureFixture
 ) -> None:
-    with pytest.raises(urllib.error.HTTPError):
-        collector.sink.write(event)
-    assert len(collector.bodies) == 1
-
-
-def test_a_call_end_refused_for_another_reason_is_not_sent_again() -> None:
-    c = _Collector(limit=10_000, refusal=400)
+    c = _Collector([(413, {}, b"too big"), (413, {}, b"too big")])
     try:
-        with pytest.raises(urllib.error.HTTPError):
-            c.sink.write(_ending("tool_call_end", {"rows": "x" * 20_000}))
+        sink = c.sink()
+        sink.write(event)
+        sink.close()
     finally:
         c.server.shutdown()
-    assert len(c.bodies) == 1
+    assert len(c.requests) == requests
+    assert "REFUSED an event" in caplog.text
+
+
+def _read_length(conn: socket.socket) -> int:
+    """Reads a request's head a byte at a time, so no body byte is taken."""
+    head = b""
+    while not head.endswith(b"\r\n\r\n"):
+        head += conn.recv(1)
+    return int(head.split(b"Content-Length: ")[1].split(b"\r\n")[0])
+
+
+def _read_body(conn: socket.socket, length: int) -> bytes:
+    raw = b""
+    while len(raw) < length:
+        raw += conn.recv(65536)
+    return raw
+
+
+def test_an_event_over_the_cap_is_not_posted_again_at_once() -> None:
+    c = _Collector([(503, {}, b"")])
+    try:
+        sink = c.sink(flush_interval_seconds=60)
+        sink.write(_ending("tool_call_end", {"rows": "x" * BATCH_MAX_BYTES}))
+        sink.close()
+    finally:
+        c.server.shutdown()
+    assert len(c.requests) == 1
+
+
+def test_a_connection_lost_after_a_large_upload_keeps_the_event_whole() -> None:
+    bodies: list[dict[str, Any]] = []
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def serve() -> None:
+        for answer in (False, True):
+            conn, _addr = listener.accept()
+            with conn:
+                bodies.append(json.loads(_read_body(conn, _read_length(conn))))
+                if answer:
+                    conn.sendall(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+
+    threading.Thread(target=serve, daemon=True).start()
+    sink = HttpSink(
+        f"http://127.0.0.1:{listener.getsockname()[1]}", api_key="k", flush_interval_seconds=0.05
+    )
+    result = {"rows": "x" * BATCH_MAX_BYTES}
+    sink.write(_ending("tool_call_end", result))
+    _until(lambda: len(bodies) == 2)
+    sink.close()
+    listener.close()
+    assert [b["payload"]["result"] for b in bodies] == [result, result]
+
+
+@pytest.mark.parametrize(
+    ("error", "cut"),
+    [
+        (urllib.error.URLError(BrokenPipeError()), True),
+        (urllib.error.URLError(ConnectionResetError()), True),
+        (urllib.error.URLError(TimeoutError()), False),
+        (ConnectionResetError(), False),
+    ],
+    ids=["pipe-while-sending", "reset-while-sending", "timeout-maybe-connecting", "reset-after"],
+)
+def test_only_a_cut_while_sending_reads_as_too_large(error: Exception, cut: bool) -> None:
+    assert _cut_while_uploading(error) is cut
+
+
+@pytest.mark.parametrize(
+    ("event", "delivered"),
+    [
+        (_ending("tool_call_end", {"rows": "x" * BATCH_MAX_BYTES}), ["e0", "e1"]),
+        (_event(0, payload={"params": {"q": "x" * BATCH_MAX_BYTES}}), ["e1"]),
+    ],
+    ids=["call-end-sent-without-result", "other-dropped"],
+)
+def test_an_event_over_the_cap_that_keeps_failing_stops_holding_up_the_rest(
+    event: dict[str, Any], delivered: list[str]
+) -> None:
+    c = _Collector([(503, {}, b"")] * 3)
+    try:
+        sink = c.sink(flush_interval_seconds=0.02)
+        sink.write(event)
+        sink.write(_event(1))
+        _until(lambda: "e1" in [e["event_id"] for e in c.events()[3:]])
+        sink.close()
+    finally:
+        c.server.shutdown()
+    assert [e["event_id"] for e in c.events()[3:]] == delivered
+
+
+def test_one_event_per_request_sends_a_413_call_end_again_without_its_result() -> None:
+    c = _Collector([(404, {}, b""), (413, {}, b"")])
+    try:
+        sink = c.sink()
+        sink.write(_ending("tool_call_end", {"rows": "x"}))
+        sink.close()
+    finally:
+        c.server.shutdown()
+    assert [path for path, _, _ in c.requests] == ["/v0/events/batch", "/v0/events", "/v0/events"]
+    assert c.requests[2][2]["payload"]["result_capture"] == "too_large"
 
 
 def test_a_connection_cut_while_a_large_body_uploads_is_read_as_too_large() -> None:
@@ -472,25 +719,182 @@ def test_a_connection_cut_while_a_large_body_uploads_is_read_as_too_large() -> N
         for _ in range(2):
             conn, _addr = listener.accept()
             with conn:
-                head = b""
-                while b"\r\n\r\n" not in head:
-                    head += conn.recv(65536)
-                length = int(head.split(b"Content-Length: ")[1].split(b"\r\n")[0])
-                if length > _SPEC_BODY_CAP:
+                length = _read_length(conn)
+                if length > BATCH_MAX_BYTES:
                     conn.sendall(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n")
                     conn.setsockopt(
                         socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00"
                     )
                     continue
-                raw = head.split(b"\r\n\r\n", 1)[1]
-                while len(raw) < length:
-                    raw += conn.recv(65536)
-                bodies.append(json.loads(raw))
+                bodies.append(json.loads(_read_body(conn, length)))
                 conn.sendall(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
 
     threading.Thread(target=serve, daemon=True).start()
     sink = HttpSink(f"http://127.0.0.1:{listener.getsockname()[1]}", api_key="k")
     sink.write(_ending("tool_call_end", {"rows": "x" * 30_000_000}))
+    sink.close()
     listener.close()
     [event] = bodies
     assert event["payload"]["result_capture"] == "too_large"
+
+
+def test_a_full_buffer_drops_the_oldest_event(collector: _Collector) -> None:
+    sink = collector.sink(buffer_size=2, flush_interval_seconds=60)
+    for n in range(3):
+        sink.write(_event(n))
+    sink.close()
+    assert [e["event_id"] for e in collector.events()] == ["e1", "e2"]
+
+
+def test_the_http_sink_never_follows_a_redirect_with_its_key() -> None:
+    seen: list[str | None] = []
+
+    class Elsewhere(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            seen.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    other = http.server.HTTPServer(("127.0.0.1", 0), Elsewhere)
+    threading.Thread(target=other.serve_forever, args=(0.01,), daemon=True).start()
+    c = _Collector([(302, {"Location": f"http://localhost:{other.server_port}/steal"}, b"")] * 9)
+    try:
+        sink = c.sink(max_retries=0)
+        sink.write(_event(0))
+        sink.close()
+    finally:
+        other.shutdown()
+        c.server.shutdown()
+    assert seen == []
+
+
+def test_close_returns_within_its_budget_when_the_collector_hangs(
+    collector: _Collector, caplog: pytest.LogCaptureFixture
+) -> None:
+    collector.hang.set()
+    sink = collector.sink(shutdown_flush_timeout_seconds=0.2, request_timeout_seconds=5)
+    sink.write(_event(0))
+    started = time.monotonic()
+    sink.close()
+    assert time.monotonic() - started < 1
+    assert "closed with 1 event(s) unsent" in caplog.text
+
+
+def test_a_write_after_close_is_not_sent(collector: _Collector) -> None:
+    sink = collector.sink()
+    sink.close()
+    sink.write(_event(0))
+    time.sleep(0.1)
+    assert collector.requests == []
+
+
+@pytest.mark.parametrize(
+    "result", [{"n": float("nan")}, {"text": "cut \ud83d"}], ids=["nan", "lone-surrogate"]
+)
+def test_an_event_that_cannot_be_encoded_is_dropped_with_a_warning(
+    collector: _Collector, caplog: pytest.LogCaptureFixture, result: Any
+) -> None:
+    sink = collector.sink()
+    sink.write(_ending("tool_call_end", result))
+    sink.write(_event(1))
+    sink.close()
+    assert [e["event_id"] for e in collector.events()] == ["e1"]
+    assert "could not be encoded" in caplog.text
+
+
+def test_a_failing_collector_is_logged_once_with_the_events_kept(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    c = _Collector([(503, {}, b"")] * 8)
+    try:
+        sink = c.sink(flush_interval_seconds=0.05, max_retries=0)
+        sink.write(_event(0))
+        _until(lambda: len(c.requests) >= 3)
+        sink.close()
+    finally:
+        c.server.shutdown()
+    failures = [r for r in caplog.records if "failed (HTTP 503)" in r.getMessage()]
+    assert len(failures) == 1
+    assert "1 event(s) kept" in failures[0].getMessage()
+
+
+def test_a_dead_sending_thread_is_started_again(
+    collector: _Collector, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sink = collector.sink(flush_interval_seconds=0)
+    real = HttpSink._take_batch_locked
+    calls = iter([True])
+
+    def dies_once(self: HttpSink) -> Any:
+        if next(calls, False):
+            raise MemoryError
+        return real(self)
+
+    monkeypatch.setattr(HttpSink, "_take_batch_locked", dies_once)
+    monkeypatch.setattr(threading, "excepthook", lambda _args: None)
+    sink.write(_event(0))
+    _until(lambda: sink._thread is not None and not sink._thread.is_alive())
+    sink.write(_event(1))
+    sink.close()
+    assert [e["event_id"] for e in collector.events()] == ["e0", "e1"]
+
+
+def test_a_write_after_close_is_warned_about_once(
+    collector: _Collector, caplog: pytest.LogCaptureFixture
+) -> None:
+    sink = collector.sink()
+    sink.close()
+    sink.write(_event(0))
+    sink.write(_event(1))
+    assert caplog.text.count("written after the HTTP sink closed") == 1
+
+
+def test_flush_soon_sends_without_waiting_for_the_interval(collector: _Collector) -> None:
+    sink = collector.sink(flush_interval_seconds=60)
+    sink.write(_event(0))
+    sink.flush_soon()
+    _until(lambda: collector.requests)
+    sink.close()
+
+
+def test_after_flush_soon_a_later_write_goes_without_waiting(collector: _Collector) -> None:
+    sink = collector.sink(flush_interval_seconds=60)
+    sink.flush_soon()
+    sink.write(_event(0))
+    _until(lambda: collector.requests)
+    sink.close()
+
+
+def test_the_sink_sends_what_it_holds_at_process_exit(
+    collector: _Collector, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hooks: list[Any] = []
+    monkeypatch.setattr(atexit, "register", hooks.append)
+    monkeypatch.setattr(atexit, "unregister", lambda _: None)
+    sink = collector.sink(flush_interval_seconds=60)
+    sink.write(_event(0))
+    [hook] = hooks
+    hook()
+    assert [e["event_id"] for e in collector.events()] == ["e0"]
+
+
+def test_a_multi_sink_close_starts_every_leg_before_waiting_on_the_first() -> None:
+    slow = [_Collector(), _Collector()]
+    for c in slow:
+        c.hang.set()
+    try:
+        sinks = [c.sink(shutdown_flush_timeout_seconds=1, request_timeout_seconds=5) for c in slow]
+        multi = MultiSink(list(sinks))
+        multi.write(_event(0))
+        closing = threading.Thread(target=multi.close)
+        closing.start()
+        _until(lambda: all(c.requests for c in slow), seconds=0.5)
+        closing.join()
+    finally:
+        for c in slow:
+            c.release.set()
+            c.server.shutdown()

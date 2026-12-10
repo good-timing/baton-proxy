@@ -13,8 +13,9 @@ Four concrete sinks plus a fan-out:
   would corrupt the protocol. Same constraint as baton-sdk's StdoutSink.)
 - ``FileSink`` — JSONL append to a path. Line-buffered so `tail -f` /
   `cat` shows events immediately.
-- ``HttpSink`` — POST to ``{url}/v0/events`` with bearer auth. Same
-  wire contract as baton-sdk.
+- ``HttpSink`` — batches to ``{url}/v0/events/batch`` with bearer auth,
+  sent from its own thread. baton-sdk's rules, except that an event over
+  1 MiB goes alone to ``{url}/v0/events``.
 - ``MultiSink`` — fan out to a list; a failure in one sink doesn't stop
   the others.
 
@@ -25,16 +26,25 @@ for the common dev pattern of tee-to-disk + live stderr).
 
 from __future__ import annotations
 
+import atexit
+import http.client
 import io
+import itertools
 import json
 import logging
+import math
 import os
-import ssl
+import re
 import sys
+import threading
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 from abc import ABC, abstractmethod
+from collections import deque
+from dataclasses import dataclass
+from time import monotonic
 from typing import Any
 
 from baton_proxy._no_redirect import no_redirect_urlopen
@@ -42,14 +52,27 @@ from baton_proxy._urls import shown_url
 
 logger = logging.getLogger(__name__)
 
-# ``result_capture`` on a call end sent again without its result (SPEC §11.4).
+# ``result_capture`` on a call end sent without its result (SPEC §11.4).
 TOO_LARGE = "too_large"
 _ERROR_BODY_CAP = 2000
-_SPEC_BODY_CAP = 1_048_576
 
-# Per-POST timeout — keep tight so the drain thread doesn't block forever
-# on a dead remote endpoint. The proxy I/O path is unaffected either way.
-_POST_TIMEOUT_S = 5.0
+#: SPEC §2.5's caps on one batch.
+BATCH_MAX_EVENTS = 100
+BATCH_MAX_BYTES = 1_048_576
+#: SPEC §11.2 rule 4: how long the oldest waiting event waits for a batch to fill.
+FLUSH_INTERVAL_SECONDS = 5.0
+#: SPEC §11.2 rule 3's bound.
+QUEUE_BOUND = 1000
+SHUTDOWN_FLUSH_TIMEOUT_SECONDS = 3.0
+
+_BATCH_OPEN = b'{"events":['
+_BATCH_CLOSE = b"]}"
+_BATCH_PATH = "/v0/events/batch"
+_SINGLE_PATH = "/v0/events"
+_RETRY_AFTER_MIN_SECONDS = 1.0
+_RETRY_AFTER_MAX_SECONDS = 60.0
+_OVER_THE_CAP_TIMEOUT_SECONDS = 5.0
+_OVER_THE_CAP_TRIES = 3
 
 
 class Sink(ABC):
@@ -59,11 +82,14 @@ class Sink(ABC):
 
     @abstractmethod
     def write(self, event: dict[str, Any]) -> None:
-        """Deliver one event envelope. May block; raises on transport failure."""
+        """Deliver or queue one event envelope. May block; raises when it fails."""
 
     @abstractmethod
     def close(self) -> None:
         """Release any held resources. Called from Emitter.stop()."""
+
+    def flush_soon(self) -> None:  # noqa: B027 — only a queueing sink has anything to do
+        """Start sending whatever is queued, without waiting for it."""
 
 
 class StderrSink(Sink):
@@ -138,75 +164,564 @@ class FileSink(Sink):
             pass
 
 
+class _CircuitBreaker:
+    """Opens after ``threshold`` consecutive failures; after ``reset_seconds``
+    one try goes through, which closes it on success."""
+
+    def __init__(self, threshold: int, reset_seconds: float) -> None:
+        self._threshold = threshold
+        self._reset_seconds = reset_seconds
+        self._failures = 0
+        self._opened_at: float | None = None
+
+    def can_request(self) -> bool:
+        return self._opened_at is None or monotonic() - self._opened_at >= self._reset_seconds
+
+    def seconds_until_retry(self) -> float:
+        if self._opened_at is None:
+            return 0.0
+        return max(0.0, self._opened_at + self._reset_seconds - monotonic())
+
+    def record_success(self) -> None:
+        self._failures = 0
+        self._opened_at = None
+
+    def record_failure(self) -> None:
+        self._failures += 1
+        if self._failures >= self._threshold:
+            self._opened_at = monotonic()
+
+
+@dataclass(slots=True)
+class _Pending:
+    event: dict[str, Any]
+    body: bytes
+    recorded_at: float
+    failed_tries: int = 0
+
+
 class HttpSink(Sink):
-    """POST events to ``{base_url}/v0/events`` with Authorization: Bearer.
+    """POSTs events to a collector in batches (SPEC §2.5, §11.2 rule 4):
+    ``POST {url}/v0/events/batch`` with ``{"events": [...]}``, the same rules
+    and defaults as baton-sdk's ``HttpSink``.
 
-    Same wire contract as baton-sdk's HttpSink and the collector's
-    ``IncomingEvent`` schema. Uses stdlib urllib (no httpx) — the proxy is
-    zero-deps by design."""
+    ``write()`` only queues the event. A daemon thread sends: when 100 events
+    wait, when the next would take the body over 1 MiB, or
+    ``flush_interval_seconds`` after the oldest waiting event was written. The
+    queue is bounded and drops the oldest event when full. Failed sends retry
+    with backoff and are kept for a later try; a circuit breaker stops sending
+    to an endpoint that keeps failing.
 
-    def __init__(self, base_url: str, *, api_key: str) -> None:
+    Unlike baton-sdk, an event over the batch cap is still sent: alone, to
+    ``/v0/events``, because a collector may raise its limit past 1 MiB. Refused
+    as too large, a call's end goes again without its result."""
+
+    REFUSAL_BODY_MAX_LEN = 500
+    REFUSAL_LOG_SECONDS = 60.0
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        api_key: str,
+        buffer_size: int = QUEUE_BOUND,
+        request_timeout_seconds: float = 1.0,
+        max_retries: int = 3,
+        backoff_base_seconds: float = 0.1,
+        backoff_max_seconds: float = 5.0,
+        circuit_breaker_threshold: int = 5,
+        circuit_breaker_reset_seconds: float = 30.0,
+        shutdown_flush_timeout_seconds: float = SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
+        flush_interval_seconds: float = FLUSH_INTERVAL_SECONDS,
+    ) -> None:
         if not api_key:
             raise ValueError(f"HttpSink requires an api_key (BATON_API_KEY) for sink {base_url}")
         self._url = base_url.rstrip("/")
-        self._api_key = api_key
+        self._headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
+        self._bound = buffer_size
+        self._request_timeout = request_timeout_seconds
+        self._max_retries = max_retries
+        self._backoff_base = backoff_base_seconds
+        self._backoff_max = backoff_max_seconds
+        self._circuit = _CircuitBreaker(circuit_breaker_threshold, circuit_breaker_reset_seconds)
+        self._shutdown_flush_timeout = shutdown_flush_timeout_seconds
+        self._flush_interval = flush_interval_seconds
+        self._cond = threading.Condition()
+        self._stopped = threading.Event()
+        self._waiting: deque[_Pending] = deque()
+        self._waiting_bytes = 0
+        self._in_flight: deque[_Pending] = deque()
+        self._flushes: list[threading.Event] = []
+        self._retry_at = -math.inf
+        self._not_before = -math.inf
+        self._one_per_request = False
+        self._overflow_warned = False
+        self._closed_write_warned = False
+        self._failure_logged_at = -math.inf
+        self._stopping = False
+        self._draining = False
+        self._failures = 0
+        self._thread: threading.Thread | None = None
+        self._refusals: dict[str, tuple[float, int]] = {}
 
     def write(self, event: dict[str, Any]) -> None:
-        body = json.dumps(event).encode("utf-8")
+        if self._stopping:
+            if not self._closed_write_warned:
+                self._closed_write_warned = True
+                logger.warning(
+                    "baton-proxy: an event written after the HTTP sink closed is dropped."
+                )
+            return
         try:
-            self._post(body)
-        except OSError as e:
-            smaller = _without_result(event) if _refused_as_too_large(e, len(body)) else None
-            if smaller is None:
-                raise
+            body = _dumps(event)
+        except ValueError as e:
+            # Only the type: the message can quote the event's own text.
+            logger.warning(
+                "baton-proxy: a %s event could not be encoded and has been dropped (%s).",
+                event.get("event_type"),
+                type(e).__name__,
+            )
+            return
+        with self._cond:
+            if self._stopping:
+                return
+            if len(self._waiting) >= self._bound:
+                if not self._overflow_warned:
+                    self._overflow_warned = True
+                    logger.warning(
+                        "baton-proxy: HTTP sink buffer full (%d); oldest events dropped. "
+                        "Further overflows are not logged.",
+                        self._bound,
+                    )
+                self._drop_oldest_locked()
+            self._waiting.append(_Pending(event, body, monotonic()))
+            self._waiting_bytes += len(body)
+            if self._thread is None:
+                atexit.register(self.close)
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run, name="baton-proxy-http-sink", daemon=True
+                )
+                self._thread.start()
+            self._cond.notify()
+
+    def flush_soon(self) -> None:
+        """From now on, every event is due as soon as it is written."""
+        with self._cond:
+            self._draining = True
+            self._cond.notify()
+
+    def close(self) -> None:
+        """Sends what is waiting, within ``shutdown_flush_timeout_seconds``
+        unless a ``429`` wait or the circuit holds sends, then stops."""
+        done = threading.Event()
+        with self._cond:
+            if self._stopping:
+                return
+            if self._pending():
+                self._flushes.append(done)
+                self._cond.notify()
+            else:
+                done.set()
+        done.wait(self._shutdown_flush_timeout)
+        atexit.unregister(self.close)
+        with self._cond:
+            self._stopping = True
+            unsent = self._pending()
+            self._waiting.clear()
+            self._in_flight.clear()
+            self._waiting_bytes = 0
+            self._finish_flushes_locked()
+            self._cond.notify_all()
+        self._stopped.set()
+        if unsent:
+            logger.warning("baton-proxy: the HTTP sink closed with %d event(s) unsent.", unsent)
+        self._log_unwarned_refusals()
+
+    def _pending(self) -> int:
+        return len(self._waiting) + len(self._in_flight)
+
+    def _drop_oldest_locked(self) -> None:
+        self._waiting_bytes -= len(self._waiting.popleft().body)
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                if self._stopping:
+                    return
+                wait = self._seconds_until_due_locked(monotonic())
+                if wait is None or wait > 0:
+                    self._cond.wait(wait)
+                    continue
+                batch = self._take_batch_locked()
+            if batch:
+                self._send_guarded(batch)
+
+    def _seconds_until_due_locked(self, now: float) -> float | None:
+        """0 to send now, else how long to wait; None waits for a write."""
+        if not self._waiting:
+            self._finish_flushes_locked()
+            return None
+        if not self._circuit.can_request():
+            self._finish_flushes_locked()
+            return self._circuit.seconds_until_retry()
+        if self._not_before > now:
+            self._finish_flushes_locked()
+            return self._not_before - now
+        if self._flushes:
+            return 0.0
+        if self._retry_at > now:
+            return self._retry_at - now
+        if self._draining or len(self._waiting) >= BATCH_MAX_EVENTS:
+            return 0.0
+        if _body_size(len(self._waiting), self._waiting_bytes) > BATCH_MAX_BYTES:
+            return 0.0
+        return max(0.0, self._waiting[0].recorded_at + self._flush_interval - now)
+
+    def _finish_flushes_locked(self) -> None:
+        for done in self._flushes:
+            done.set()
+        self._flushes = []
+
+    def _take_batch_locked(self) -> list[_Pending]:
+        """The next batch, within SPEC §2.5's caps and with one ``tenant_id``
+        and ``vendor_id``, moved from waiting to in flight."""
+        batch: list[_Pending] = []
+        body_bytes = 0
+        owner: tuple[Any, Any] | None = None
+        for pending in itertools.islice(self._waiting, BATCH_MAX_EVENTS):
+            sender = (pending.event.get("tenant_id"), pending.event.get("vendor_id"))
+            size = _body_size(len(batch) + 1, body_bytes + len(pending.body))
+            if batch and (sender != owner or size > BATCH_MAX_BYTES):
+                break
+            owner = sender
+            body_bytes += len(pending.body)
+            batch.append(pending)
+        for _ in batch:
+            self._in_flight.append(self._waiting.popleft())
+        self._waiting_bytes -= body_bytes
+        return batch
+
+    def _send_guarded(self, batch: list[_Pending]) -> None:
+        try:
+            sent = self._send(batch)
+        except Exception:  # noqa: BLE001 — not the events' fault, so they are kept
+            logger.warning("baton-proxy: sending events failed", exc_info=True)
+            self._failed("an unexpected error")
+            sent = False
+        if not sent:
+            self._put_back_in_flight()
+
+    def _put_back_in_flight(self) -> None:
+        with self._cond:
+            if self._stopping:
+                self._in_flight.clear()
+                return
+            for pending in reversed(self._in_flight):
+                self._waiting.appendleft(pending)
+                self._waiting_bytes += len(pending.body)
+            self._in_flight.clear()
+            dropped = 0
+            while len(self._waiting) > self._bound:
+                self._drop_oldest_locked()
+                dropped += 1
+        if dropped:
+            logger.warning(
+                "baton-proxy: HTTP sink buffer full (%d); %d oldest event(s) dropped.",
+                self._bound,
+                dropped,
+            )
+
+    def _send(self, batch: list[_Pending]) -> bool:
+        """True when every event in ``batch`` was delivered or refused; False
+        when they are kept for a later try."""
+        parts = [batch]
+        while parts:
+            part = parts.pop(0)
+            if not _fits_a_batch(part[0].body):
+                # _take_batch_locked lets an event over the cap in only as a batch of one.
+                if not self._send_over_the_cap(part[0]):
+                    return False
+                continue
+            if self._one_per_request:
+                if not self._send_one_per_request(part):
+                    return False
+                continue
+            answer = self._post(_BATCH_PATH, _batch_body(part))
+            if answer is None:
+                return False
+            status, data = answer
+            if status in (404, 405):
+                self._one_per_request = True
+                logger.info(
+                    "baton-proxy: the collector has no batch endpoint; sending one event per request."
+                )
+                parts.insert(0, part)
+            elif status == 413 and len(part) > 1:
+                half = len(part) // 2
+                parts[0:0] = [part[:half], part[half:]]
+            elif 200 <= status < 300:
+                self._settle(_per_event_results(part, data), status)
+            else:
+                text = _text_of(data)
+                self._settle([(p, text) for p in part], status)
+        return True
+
+    def _send_one_per_request(self, part: list[_Pending]) -> bool:
+        for pending in part:
+            answer = self._post(_SINGLE_PATH, pending.body)
+            if answer is None or not self._settle_alone(pending, answer):
+                return False
+        return True
+
+    def _send_over_the_cap(self, pending: _Pending) -> bool:
+        """One event over the batch cap, alone to ``/v0/events``. False when
+        it is kept; after ``_OVER_THE_CAP_TRIES`` failures it stops holding up
+        the events behind it."""
+        failures = self._failures
+        answer = self._post(_SINGLE_PATH, pending.body, over_the_cap=True)
+        if answer is not None:
+            return self._settle_alone(pending, answer)
+        if self._failures > failures:
+            pending.failed_tries += 1
+            if pending.failed_tries >= _OVER_THE_CAP_TRIES:
+                self._give_up_over_the_cap(pending)
+        return False
+
+    def _give_up_over_the_cap(self, pending: _Pending) -> None:
+        smaller = _without_result(pending.event)
+        if smaller is not None:
+            logger.warning(
+                "baton-proxy: a %s event over 1 MiB failed to send %d times; it is "
+                "sent without its result (%d bytes).",
+                pending.event["event_type"],
+                pending.failed_tries,
+                smaller["payload"]["result_size_bytes"],
+            )
+            pending.event, pending.body, pending.failed_tries = smaller, _dumps(smaller), 0
+            return
+        with self._cond:
+            if self._in_flight and self._in_flight[0] is pending:
+                self._in_flight.popleft()
+        logger.warning(
+            "baton-proxy: a %s event over 1 MiB failed to send %d times and has been dropped.",
+            pending.event.get("event_type"),
+            pending.failed_tries,
+        )
+
+    def _settle_alone(self, pending: _Pending, answer: tuple[int, bytes]) -> bool:
+        """Settles one event sent alone; a 413 sends a call's end again
+        without its result (SPEC §11.2 rule 4). False when it is kept."""
+        status, data = answer
+        smaller = _without_result(pending.event) if status == 413 else None
+        if smaller is not None:
             logger.warning(
                 "baton-proxy: a %s event is over the collector's limit; it is sent "
                 "without its result (%d bytes).",
-                event["event_type"],
+                pending.event["event_type"],
                 smaller["payload"]["result_size_bytes"],
             )
-            self._post(json.dumps(smaller).encode("utf-8"))
+            body = _dumps(smaller)
+            resent = self._post(_SINGLE_PATH, body, over_the_cap=not _fits_a_batch(body))
+            if resent is None:
+                return False
+            status, data = resent
+        self._settle([(pending, None if 200 <= status < 300 else _text_of(data))], status)
+        return True
 
-    def _post(self, body: bytes) -> None:
-        url = f"{self._url}/v0/events"
-        req = urllib.request.Request(
-            url,
-            data=body,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self._api_key}",
-            },
+    def _post(
+        self, path: str, body: bytes, *, over_the_cap: bool = False
+    ) -> tuple[int, bytes] | None:
+        """The collector's final answer, or None when the events are kept: a
+        5xx, 3xx, 429 or network failure after the retries, a ``Retry-After``
+        wait, or a close. Over the cap, a cut upload answers 413."""
+        if over_the_cap:
+            # Not repeated at once: an upload this size holds up every event behind it.
+            retries, timeout = 0, max(self._request_timeout, _OVER_THE_CAP_TIMEOUT_SECONDS)
+        else:
+            retries, timeout = self._max_retries, self._request_timeout
+        for attempt in range(retries + 1):
+            if self._stopping:
+                return None
+            request = urllib.request.Request(
+                self._url + path, data=body, method="POST", headers=self._headers
+            )
+            status: int | None = None
+            cause = ""
+            try:
+                with no_redirect_urlopen(request, timeout=timeout) as response:
+                    status, headers, data = response.status, response.headers, response.read()
+            except urllib.error.HTTPError as e:
+                status, headers, data = e.code, e.headers, _read_quietly(e)
+            except (OSError, http.client.HTTPException) as e:
+                if over_the_cap and _cut_while_uploading(e):
+                    return 413, b""
+                cause = type(e).__name__
+            if status == 429:
+                wait = _retry_after_seconds(headers)
+                if wait is not None:
+                    # The endpoint answered, so the circuit is not told.
+                    with self._cond:
+                        self._not_before = monotonic() + wait
+                        self._finish_flushes_locked()
+                    return None
+            elif status is not None and (200 <= status < 300 or 400 <= status < 500):
+                # A 4xx proves the endpoint is alive: opening the circuit would
+                # stop the good events too.
+                self._circuit.record_success()
+                return status, data
+            if attempt < retries:
+                backoff = min(self._backoff_base * (2**attempt), self._backoff_max)
+                if self._stopped.wait(backoff):
+                    return None
+        self._failed(f"HTTP {status}" if status is not None else cause)
+        return None
+
+    def _failed(self, cause: str) -> None:
+        self._circuit.record_failure()
+        now = monotonic()
+        with self._cond:
+            self._failures += 1
+            # The floor keeps a flush interval of 0 from retrying in a tight loop.
+            self._retry_at = now + max(self._flush_interval, self._backoff_base)
+            self._finish_flushes_locked()
+            waiting = self._pending()
+            log = now - self._failure_logged_at >= self.REFUSAL_LOG_SECONDS
+            if log:
+                self._failure_logged_at = now
+        if log:
+            logger.warning(
+                "baton-proxy: sending events to %s failed (%s); %d event(s) kept for a later try.",
+                shown_url(self._url),
+                cause,
+                waiting,
+            )
+
+    def _settle(self, outcomes: list[tuple[_Pending, str | None]], status: int) -> None:
+        """Takes answered events out of flight. An outcome's text is None for
+        a delivered event, else what the collector said refusing it."""
+        refused: list[str] = []
+        with self._cond:
+            if self._stopping:
+                return
+            for pending, refusal in outcomes:
+                if self._in_flight and self._in_flight[0] is pending:
+                    self._in_flight.popleft()
+                if refusal is not None:
+                    refused.append(refusal)
+        if refused:
+            self._log_refusal(str(status), refused[0], len(refused))
+
+    def _log_refusal(self, label: str, detail: str, count: int) -> None:
+        """Once a minute per status, with the collector's text, which names the
+        field at fault."""
+        now = monotonic()
+        with self._cond:
+            logged_at, unlogged = self._refusals.get(label, (-math.inf, 0))
+            if now - logged_at < self.REFUSAL_LOG_SECONDS:
+                self._refusals[label] = (logged_at, unlogged + count)
+                return
+            self._refusals[label] = (now, 0)
+        logger.warning(
+            "baton-proxy: collector REFUSED %s (HTTP %s): %s; nothing retries a refusal.%s",
+            "an event and it has been dropped"
+            if count == 1
+            else f"{count} events and they have been dropped",
+            label,
+            _escape_for_log(detail[: self.REFUSAL_BODY_MAX_LEN]),
+            f" {unlogged} more refused since the last such warning." if unlogged else "",
         )
-        # Let the caller (Emitter._deliver) see HTTP / URL errors and log
-        # them once per failure; don't double-log here.
-        with no_redirect_urlopen(req, timeout=_POST_TIMEOUT_S) as resp:
-            if resp.status >= 400:
-                raise urllib.error.HTTPError(
-                    url, resp.status, f"HTTP {resp.status}", resp.headers, None
-                )
 
-    def close(self) -> None:
-        return
+    def _log_unwarned_refusals(self) -> None:
+        with self._cond:
+            unlogged = sum(n for _, n in self._refusals.values())
+            self._refusals = {}
+        if unlogged:
+            logger.warning(
+                "baton-proxy: the HTTP sink closed; %d more event(s) refused since the "
+                "last such warning.",
+                unlogged,
+            )
 
 
-def _refused_as_too_large(error: OSError, body_bytes: int) -> bool:
-    """A 413, or a body over the SPEC §2.5 cap whose upload the collector cut
-    or never finished reading, which is how an early 413 can arrive."""
-    if isinstance(error, urllib.error.HTTPError):
-        return error.code == 413
-    reason = error.reason if isinstance(error, urllib.error.URLError) else error
-    return body_bytes > _SPEC_BODY_CAP and isinstance(
-        reason,
-        (
-            BrokenPipeError,
-            ConnectionResetError,
-            ConnectionAbortedError,
-            TimeoutError,
-            ssl.SSLEOFError,
-            ssl.SSLZeroReturnError,
-        ),
+def _dumps(value: Any) -> bytes:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode(
+        "utf-8"
     )
+
+
+def _fits_a_batch(body: bytes) -> bool:
+    return _body_size(1, len(body)) <= BATCH_MAX_BYTES
+
+
+def _cut_while_uploading(error: Exception) -> bool:
+    """How a collector's early 413 can arrive while a large body uploads.
+    urllib wraps a failure while sending in URLError, one while waiting for the
+    answer not. A timeout or TLS failure can be the connect, so it is not one."""
+    return isinstance(error, urllib.error.URLError) and isinstance(
+        error.reason,
+        (BrokenPipeError, ConnectionResetError, ConnectionAbortedError),
+    )
+
+
+def _body_size(count: int, body_bytes: int) -> int:
+    """Bytes of a batch body holding ``count`` events of ``body_bytes`` in all."""
+    return len(_BATCH_OPEN) + len(_BATCH_CLOSE) + body_bytes + max(count - 1, 0)
+
+
+def _batch_body(part: list[_Pending]) -> bytes:
+    return _BATCH_OPEN + b",".join(p.body for p in part) + _BATCH_CLOSE
+
+
+def _retry_after_seconds(headers: Any) -> float | None:
+    """SPEC §2.5: whole seconds, from 1 to 60; None for any other value."""
+    value = headers.get("Retry-After") if headers is not None else None
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value.strip()):
+        return None
+    return min(max(float(value), _RETRY_AFTER_MIN_SECONDS), _RETRY_AFTER_MAX_SECONDS)
+
+
+def _read_quietly(error: urllib.error.HTTPError) -> bytes:
+    try:
+        return error.read()
+    except Exception:  # noqa: BLE001 — the status is the answer; the text is extra
+        return b""
+
+
+def _text_of(data: bytes) -> str:
+    return data.decode("utf-8", errors="replace")
+
+
+_LOG_ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
+def _escape_for_log(text: str) -> str:
+    """So a remote server's text cannot break or recolour a log line."""
+    return "".join(
+        f"\\u{{{ord(c):x}}}"
+        if c == "\\" or unicodedata.category(c) in _LOG_ESCAPED_CATEGORIES
+        else c
+        for c in text
+    )
+
+
+def _per_event_results(part: list[_Pending], data: bytes) -> list[tuple[_Pending, str | None]]:
+    """SPEC §2.5's results, matched by ``event_id``. An event with no readable
+    result was delivered: the collector answered 2xx."""
+    refusals: dict[str, str] = {}
+    try:
+        results = json.loads(data.decode("utf-8-sig", errors="replace"))["results"]
+    except Exception:  # noqa: BLE001 — an unreadable body still means 2xx
+        results = []
+    for result in results if isinstance(results, list) else []:
+        if not isinstance(result, dict) or not isinstance(result.get("event_id"), str):
+            continue
+        if result.get("status") != "refused":
+            continue
+        error = result.get("error")
+        error = error if isinstance(error, dict) else {}
+        refusals[result["event_id"]] = f"{error.get('code', 'refused')}: {error.get('message', '')}"
+    return [(p, refusals.get(str(p.event.get("event_id")))) for p in part]
 
 
 def _without_result(event: dict[str, Any]) -> dict[str, Any] | None:
@@ -319,7 +834,13 @@ class MultiSink(Sink):
         if first_error is not None:
             raise first_error
 
+    def flush_soon(self) -> None:
+        for s in self._sinks:
+            s.flush_soon()
+
     def close(self) -> None:
+        # Every leg starts sending before any close waits, so they send at once.
+        self.flush_soon()
         for s in self._sinks:
             try:
                 s.close()

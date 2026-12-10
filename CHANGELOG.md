@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **The HTTP sink sends batches, with the same rules and defaults as baton-sdk's `HttpSink`** (SPEC §2.5, §11.2 rule 4). Events go to `/v0/events/batch`, up to 100 events or 1 MiB per request, when 100 wait, when the next would pass 1 MiB, or 5 seconds after the oldest was written; close sends what is waiting within 3 seconds. A `429` with `Retry-After` keeps the events and waits; a `5xx`, `3xx` or network failure retries with backoff and keeps them for a later try; a circuit breaker stops sending after 5 failures in a row, for 30 seconds. A collector with no batch endpoint (`404`/`405`) gets one event per request. Before, every event was its own request and any failure, a `429` included, lost it.
+- **An event over 1 MiB is sent alone to `/v0/events`**, not in a batch, so a collector that raised its limit past 1 MiB still gets it whole. baton-sdk strips such an event's result before sending; the proxy does not. A `413` splits a batch in two, and a batch of one refused with `413` is dropped and logged (SPEC §11.2 rule 4). An event over 1 MiB, or any event when the collector takes one per request, refused with `413` or with its upload cut, is sent again without its result if it is a call's end or error, marked `result_capture: "too_large"` (SPEC §11.4), as before; any other is dropped and logged. An event over 1 MiB that fails to send 3 times is sent without its result, or dropped, so it does not hold up the events behind it.
+- **An event that cannot be encoded as JSON is dropped with a warning**, as baton-sdk drops it: a `NaN`, or a lone surrogate such as half an emoji a server cut in two. Before, both were sent.
+- **Events still buffered when the process exits are sent first**, within the 3-second budget, and once the client disconnects every event is sent as soon as it is written.
+- **A refusal is logged with the collector's text**, at most once a minute per status, including events a batch's results refuse.
+
 ## [0.9.3] — 2026-11-24
 
 ### Changed

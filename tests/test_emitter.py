@@ -25,9 +25,10 @@ class _StubReceiver(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length).decode("utf-8")
         try:
-            self.received.append(json.loads(body))
+            parsed = json.loads(body)
         except json.JSONDecodeError:
-            self.received.append({"_raw": body})
+            parsed = {"_raw": body}
+        self.received.extend(parsed["events"] if self.path.endswith("/batch") else [parsed])
         self.auth_headers.append(self.headers.get("Authorization", ""))
         self.send_response(201)
         self.send_header("Content-Type", "application/json")
@@ -110,8 +111,8 @@ def test_emits_tool_call_start_end_error() -> None:
             result=None,
             call_id="c1",
         )
-        assert _wait_for(lambda: len(_StubReceiver.received) >= 3)
         e.stop()
+        assert len(_StubReceiver.received) >= 3
     finally:
         server.shutdown()
 
@@ -158,8 +159,8 @@ def test_scrubs_pii_before_payload_reaches_sink() -> None:
             duration_ms=10,
             call_id="c1",
         )
-        assert _wait_for(lambda: len(_StubReceiver.received) >= 2)
         e.stop()
+        assert len(_StubReceiver.received) >= 2
     finally:
         server.shutdown()
 
@@ -199,8 +200,8 @@ def test_a_report_is_scrubbed_before_it_reaches_the_sink() -> None:
             intent="find a contact",
             suggested_improvement=None,
         )
-        assert _wait_for(lambda: len(_StubReceiver.received) >= 1)
         e.stop()
+        assert len(_StubReceiver.received) >= 1
     finally:
         server.shutdown()
 
@@ -226,8 +227,8 @@ def test_a_copied_note_from_extmcp_is_not_sent() -> None:
             tool_name="alpha",
         )
         e.enqueue_annotation(intent=None, suggested_improvement=None, what_happened="marker")
-        assert _wait_for(lambda: len(_StubReceiver.received) >= 1)
         e.stop()
+        assert len(_StubReceiver.received) >= 1
     finally:
         server.shutdown()
 
@@ -248,8 +249,8 @@ def test_emits_annotation() -> None:
             suggested_improvement="distinguish 404 from transport error",
             # expected_outcome and workflow left as None — must be omitted.
         )
-        assert _wait_for(lambda: len(_StubReceiver.received) >= 1)
         e.stop()
+        assert len(_StubReceiver.received) >= 1
     finally:
         server.shutdown()
 
@@ -285,8 +286,8 @@ def test_tool_call_start_omits_the_goal_keys_it_was_not_given() -> None:
             call_workflow="prepare campaign approval",
             call_id="c1",
         )
-        assert _wait_for(lambda: len(_StubReceiver.received) >= 1)
         e.stop()
+        assert len(_StubReceiver.received) >= 1
     finally:
         server.shutdown()
 
@@ -305,8 +306,8 @@ def test_sequence_numbers_are_monotonic() -> None:
         e.start()
         for i in range(5):
             e.enqueue_tool_call_start(tool_name=f"t{i}", params={}, call_id="c1")
-        assert _wait_for(lambda: len(_StubReceiver.received) >= 5)
         e.stop()
+        assert len(_StubReceiver.received) >= 5
     finally:
         server.shutdown()
 
@@ -692,8 +693,8 @@ def test_tool_list_end_omits_a_surface_hash_it_was_not_given() -> None:
         e.start()
         e.enqueue_tool_list_end(count=1, duration_ms=5, surface_hash=None)
         e.enqueue_tool_list_end(count=1, duration_ms=5, surface_hash="sha256:abc")
-        assert _wait_for(lambda: len(_StubReceiver.received) >= 2)
         e.stop()
+        assert len(_StubReceiver.received) >= 2
     finally:
         server.shutdown()
 

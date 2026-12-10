@@ -92,7 +92,7 @@ class Config:
     session_id: str
 
     # Where emitted events go. A URL whose scheme selects the sink:
-    #   https://collector.example.com  -> HTTP POST to {url}/v0/events
+    #   https://collector.example.com  -> HTTP POST to {url}/v0/events/batch
     #   file:///tmp/events.jsonl     -> append-JSONL to the local path
     #   stderr:                      -> JSONL to stderr
     # Comma-separated values fan out (MultiSink). Defaults via from_env() to

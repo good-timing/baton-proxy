@@ -83,7 +83,9 @@ class _Console:
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 payload = json.loads(self.rfile.read(length))
-                console.events.extend(payload if isinstance(payload, list) else [payload])
+                console.events.extend(
+                    payload["events"] if self.path.endswith("/batch") else [payload]
+                )
                 self.send_response(202)
                 self.send_header("Content-Length", "0")
                 self.end_headers()

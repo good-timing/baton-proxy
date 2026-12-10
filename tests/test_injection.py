@@ -389,7 +389,8 @@ class _StubIngest(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length).decode("utf-8")
         try:
-            self.received.append(json.loads(body))
+            parsed = json.loads(body)
+            self.received.extend(parsed["events"] if self.path.endswith("/batch") else [parsed])
         except json.JSONDecodeError:
             self.received.append({"_raw": body})
         self.send_response(201)

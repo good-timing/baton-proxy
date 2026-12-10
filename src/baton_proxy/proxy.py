@@ -1938,7 +1938,7 @@ def run_proxy(
 
     t_in = threading.Thread(
         target=_pump_client_to_server,
-        args=(child.stdin, processor, shutdown.arm),
+        args=(child.stdin, processor, lambda: (emitter.flush_soon(), shutdown.arm())),
         name="baton-proxy-in",
         daemon=True,
     )
