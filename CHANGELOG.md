@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **The proxy counts every event it loses, by reason, and reports the totals to the Console** (SPEC §11.2 rule 8, §11.4.7), as baton-sdk does. The reasons: `buffer_full` (the emitter's queue or the HTTP sink's buffer pushed it out), `refused` (the collector refused it), `encode_failed` (it could not be built, scrubbed or encoded), `write_failed` (a sink failed to write it, or an event over 1 MiB failed to send 3 times and could not be sent without its result), `after_close` (it was recorded after close) and `unsent_at_close` (close ran out of time). After a delivery, the HTTP sink sends a `client_report` with the running totals, at most once a minute, and only when they changed since the last report it delivered; a healthy process sends none, and none is sent at close. A report is never counted as lost. A collector that refuses a report the way one that predates it would (SPEC §11.4.7) gets no more.
+
 ## [0.9.4] — 2026-12-09
 
 ### Changed

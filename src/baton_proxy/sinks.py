@@ -41,12 +41,16 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from time import monotonic
 from typing import Any
 
+from baton_proxy import USER_AGENT
+from baton_proxy._drops import PROCESS_DROPS
 from baton_proxy._no_redirect import no_redirect_urlopen
 from baton_proxy._urls import shown_url
 
@@ -198,6 +202,8 @@ class _Pending:
     body: bytes
     recorded_at: float
     failed_tries: int = 0
+    #: Set on this sink's own ``client_report``: the totals it carries.
+    report_totals: dict[str, int] | None = None
 
 
 class HttpSink(Sink):
@@ -214,10 +220,14 @@ class HttpSink(Sink):
 
     Unlike baton-sdk, an event over the batch cap is still sent: alone, to
     ``/v0/events``, because a collector may raise its limit past 1 MiB. Refused
-    as too large, a call's end goes again without its result."""
+    as too large, a call's end goes again without its result.
+
+    After a delivery, the sink sends this process's loss totals as a
+    ``client_report`` (SPEC §11.4.7), outside the queue and never counted."""
 
     REFUSAL_BODY_MAX_LEN = 500
     REFUSAL_LOG_SECONDS = 60.0
+    REPORT_INTERVAL_SECONDS = 60.0
 
     def __init__(
         self,
@@ -263,18 +273,19 @@ class HttpSink(Sink):
         self._failures = 0
         self._thread: threading.Thread | None = None
         self._refusals: dict[str, tuple[float, int]] = {}
+        self._report: _Pending | None = None
+        self._report_at = -math.inf
+        self._reported: dict[str, int] = {}
+        self._reports_stopped = False
 
     def write(self, event: dict[str, Any]) -> None:
         if self._stopping:
-            if not self._closed_write_warned:
-                self._closed_write_warned = True
-                logger.warning(
-                    "baton-proxy: an event written after the HTTP sink closed is dropped."
-                )
+            self._drop_after_close()
             return
         try:
             body = _dumps(event)
-        except ValueError as e:
+        except Exception as e:
+            PROCESS_DROPS.add("encode_failed")
             # Only the type: the message can quote the event's own text.
             logger.warning(
                 "baton-proxy: a %s event could not be encoded and has been dropped (%s).",
@@ -284,6 +295,7 @@ class HttpSink(Sink):
             return
         with self._cond:
             if self._stopping:
+                self._drop_after_close()
                 return
             if len(self._waiting) >= self._bound:
                 if not self._overflow_warned:
@@ -318,6 +330,9 @@ class HttpSink(Sink):
         with self._cond:
             if self._stopping:
                 return
+            # SPEC §11.4.7: no report at close.
+            self._reports_stopped = True
+            self._report = None
             if self._pending():
                 self._flushes.append(done)
                 self._cond.notify()
@@ -335,13 +350,21 @@ class HttpSink(Sink):
             self._cond.notify_all()
         self._stopped.set()
         if unsent:
+            PROCESS_DROPS.add("unsent_at_close", unsent)
             logger.warning("baton-proxy: the HTTP sink closed with %d event(s) unsent.", unsent)
         self._log_unwarned_refusals()
+
+    def _drop_after_close(self) -> None:
+        PROCESS_DROPS.add("after_close")
+        if not self._closed_write_warned:
+            self._closed_write_warned = True
+            logger.warning("baton-proxy: an event written after the HTTP sink closed is dropped.")
 
     def _pending(self) -> int:
         return len(self._waiting) + len(self._in_flight)
 
     def _drop_oldest_locked(self) -> None:
+        PROCESS_DROPS.add("buffer_full")
         self._waiting_bytes -= len(self._waiting.popleft().body)
 
     def _run(self) -> None:
@@ -359,7 +382,7 @@ class HttpSink(Sink):
 
     def _seconds_until_due_locked(self, now: float) -> float | None:
         """0 to send now, else how long to wait; None waits for a write."""
-        if not self._waiting:
+        if not self._waiting and self._report is None:
             self._finish_flushes_locked()
             return None
         if not self._circuit.can_request():
@@ -376,7 +399,10 @@ class HttpSink(Sink):
             return 0.0
         if _body_size(len(self._waiting), self._waiting_bytes) > BATCH_MAX_BYTES:
             return 0.0
-        return max(0.0, self._waiting[0].recorded_at + self._flush_interval - now)
+        oldest = self._waiting[0].recorded_at if self._waiting else math.inf
+        if self._report is not None and self._rides_head_locked(self._report):
+            oldest = min(oldest, self._report_at)
+        return max(0.0, oldest + self._flush_interval - now)
 
     def _finish_flushes_locked(self) -> None:
         for done in self._flushes:
@@ -385,14 +411,22 @@ class HttpSink(Sink):
 
     def _take_batch_locked(self) -> list[_Pending]:
         """The next batch, within SPEC §2.5's caps and with one ``tenant_id``
-        and ``vendor_id``, moved from waiting to in flight."""
+        and ``vendor_id``, moved from waiting to in flight. A due report keeps
+        a place in each batch it can ride, or full batches would starve it;
+        when the head event does not fit beside it, the report goes alone
+        (SPEC §11.4.7). It rides last: ``_send`` reads a part's first event."""
         batch: list[_Pending] = []
+        riding: _Pending | None = None
+        if self._report is not None and self._rides_head_locked(self._report):
+            riding = self._report
+        held, held_bytes = (1, len(riding.body)) if riding is not None else (0, 0)
         body_bytes = 0
         owner: tuple[Any, Any] | None = None
-        for pending in itertools.islice(self._waiting, BATCH_MAX_EVENTS):
-            sender = (pending.event.get("tenant_id"), pending.event.get("vendor_id"))
-            size = _body_size(len(batch) + 1, body_bytes + len(pending.body))
-            if batch and (sender != owner or size > BATCH_MAX_BYTES):
+        for pending in itertools.islice(self._waiting, BATCH_MAX_EVENTS - held):
+            sender = _sender(pending.event)
+            size = _body_size(len(batch) + 1 + held, body_bytes + len(pending.body) + held_bytes)
+            # Alone, an event over the cap still goes (to /v0/events); beside a report it does not.
+            if (batch and sender != owner) or (size > BATCH_MAX_BYTES and (batch or held)):
                 break
             owner = sender
             body_bytes += len(pending.body)
@@ -400,7 +434,13 @@ class HttpSink(Sink):
         for _ in batch:
             self._in_flight.append(self._waiting.popleft())
         self._waiting_bytes -= body_bytes
+        if riding is not None:
+            batch.append(riding)
         return batch
+
+    def _rides_head_locked(self, report: _Pending) -> bool:
+        """Whether the queue is empty or its head event has the report's tenant and vendor."""
+        return not self._waiting or _sender(self._waiting[0].event) == _sender(report.event)
 
     def _send_guarded(self, batch: list[_Pending]) -> None:
         try:
@@ -410,13 +450,24 @@ class HttpSink(Sink):
             self._failed("an unexpected error")
             sent = False
         if not sent:
-            self._put_back_in_flight()
+            self._put_back_in_flight(batch)
 
-    def _put_back_in_flight(self) -> None:
+    def _put_back_in_flight(self, batch: list[_Pending]) -> None:
+        """A kept batch goes back to the front; then the bound applies again.
+        A report taken with no events, or sent one event per request, is not
+        kept (SPEC §11.4.7): the next delivery builds a fresh one, so failing
+        reports never hold up events."""
         with self._cond:
             if self._stopping:
                 self._in_flight.clear()
                 return
+            report = self._report
+            if (
+                report is not None
+                and any(p is report for p in batch)
+                and (len(batch) == 1 or self._one_per_request)
+            ):
+                self._report = None
             for pending in reversed(self._in_flight):
                 self._waiting.appendleft(pending)
                 self._waiting_bytes += len(pending.body)
@@ -501,8 +552,10 @@ class HttpSink(Sink):
             pending.event, pending.body, pending.failed_tries = smaller, _dumps(smaller), 0
             return
         with self._cond:
+            # After close took it out and counted it, it is not counted again.
             if self._in_flight and self._in_flight[0] is pending:
                 self._in_flight.popleft()
+                PROCESS_DROPS.add("write_failed")
         logger.warning(
             "baton-proxy: a %s event over 1 MiB failed to send %d times and has been dropped.",
             pending.event.get("event_type"),
@@ -526,7 +579,9 @@ class HttpSink(Sink):
             if resent is None:
                 return False
             status, data = resent
-        self._settle([(pending, None if 200 <= status < 300 else _text_of(data))], status)
+        self._settle(
+            [(pending, None if 200 <= status < 300 else _text_of(data))], status, alone=True
+        )
         return True
 
     def _post(
@@ -597,20 +652,77 @@ class HttpSink(Sink):
                 waiting,
             )
 
-    def _settle(self, outcomes: list[tuple[_Pending, str | None]], status: int) -> None:
+    def _settle(
+        self, outcomes: list[tuple[_Pending, str | None]], status: int, *, alone: bool = False
+    ) -> None:
         """Takes answered events out of flight. An outcome's text is None for
-        a delivered event, else what the collector said refusing it."""
+        a delivered event, else what the collector said refusing it.
+        ``alone`` is for one event sent in a request of its own."""
         refused: list[str] = []
+        delivered: dict[str, Any] | None = None
         with self._cond:
             if self._stopping:
                 return
             for pending, refusal in outcomes:
                 if self._in_flight and self._in_flight[0] is pending:
                     self._in_flight.popleft()
-                if refusal is not None:
+                elif pending.report_totals is not None:
+                    # The report itself is never counted as lost, even after close cleared it.
+                    if self._report is pending:
+                        if refusal is None:
+                            self._reported = pending.report_totals
+                        elif _refusal_means_no_reports(refusal, status, alone):
+                            self._reports_stopped = True
+                        self._report = None
+                    continue
+                if refusal is None:
+                    delivered = pending.event
+                else:
                     refused.append(refusal)
+            if refused:
+                PROCESS_DROPS.add("refused", len(refused))
+            if delivered is not None:
+                self._maybe_report_locked(delivered)
         if refused:
             self._log_refusal(str(status), refused[0], len(refused))
+        if delivered is not None:
+            PROCESS_DROPS.log_recovery()
+
+    def _maybe_report_locked(self, delivered: dict[str, Any]) -> None:
+        """Queues a report of this process's loss totals (SPEC §11.4.7) for the
+        next batch. It is kept outside the queue, so it never pushes out an
+        event and is never counted as one."""
+        now = monotonic()
+        if (
+            self._reports_stopped
+            or self._report is not None
+            or now - self._report_at < self.REPORT_INTERVAL_SECONDS
+        ):
+            return
+        totals = PROCESS_DROPS.total()
+        # `not totals` is for a forked child: its counts start empty, but it
+        # inherits this sink's `_reported`.
+        if not totals or totals == self._reported:
+            return
+        try:
+            event = {
+                "event_id": str(uuid.uuid4()),
+                "event_type": "client_report",
+                "tenant_id": delivered["tenant_id"],
+                "vendor_id": delivered["vendor_id"],
+                "session_id": PROCESS_DROPS.instance_id,
+                "sequence_number": PROCESS_DROPS.next_report_sequence(),
+                "captured_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                "consent_token": delivered["consent_token"],
+                "sdk_version": USER_AGENT,
+                "agent_runtime": "unknown",
+                "payload": {"instance_id": PROCESS_DROPS.instance_id, "dropped": totals},
+            }
+            body = _dumps(event)
+        except Exception:  # noqa: BLE001 — a report must never cost a delivery
+            return
+        self._report_at = now
+        self._report = _Pending(event, body, now, report_totals=totals)
 
     def _log_refusal(self, label: str, detail: str, count: int) -> None:
         """Once a minute per status, with the collector's text, which names the
@@ -642,6 +754,17 @@ class HttpSink(Sink):
                 "last such warning.",
                 unlogged,
             )
+
+
+def _sender(event: dict[str, Any]) -> tuple[Any, Any]:
+    return event.get("tenant_id"), event.get("vendor_id")
+
+
+def _refusal_means_no_reports(refusal: str, status: int, alone: bool) -> bool:
+    """SPEC §11.4.7: what a collector that predates ``client_report`` answers it."""
+    if alone:
+        return status in (400, 422)
+    return 200 <= status < 300 and refusal.startswith("payload_malformed:")
 
 
 def _dumps(value: Any) -> bytes:

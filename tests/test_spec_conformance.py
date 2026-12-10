@@ -14,10 +14,11 @@ from pathlib import Path
 import jsonschema
 import pytest
 
+from baton_proxy._drops import PROCESS_DROPS
 from baton_proxy.config import Config
 from baton_proxy.emitter import Emitter
 from baton_proxy.identity import Organization, Principal
-from baton_proxy.sinks import _without_result
+from baton_proxy.sinks import HttpSink, _without_result
 from tests.fixture_responses import BAD_CURSOR
 
 HERE = Path(__file__).parent
@@ -42,9 +43,9 @@ SENT_BY_THE_HTTP_SINK = {
     "tool_call_error": {"result_size_bytes"},
 }
 
-# Event types the schema declares and the proxy does not send: it counts no
-# lost events (SPEC §11.4.7).
-TYPES_NOT_SENT = {"client_report"}
+# Sent only by the HTTP sink after a loss, which the stdio scenario has none
+# of; the test validates one the sink builds instead (SPEC §11.4.7).
+TYPES_NOT_IN_THE_SCENARIO = {"client_report"}
 
 NEVER_SENT = {
     "annotation": {"signal_type", "expected_outcome", "workflow"},
@@ -184,6 +185,17 @@ def _run_stdio() -> list[dict]:
     return events
 
 
+def _client_report() -> dict:
+    """A report as the HTTP sink builds it, from the envelope of a delivered event."""
+    PROCESS_DROPS.add("refused")
+    sink = HttpSink("http://127.0.0.1:9", api_key="k")
+    sink._maybe_report_locked(
+        {"tenant_id": "t", "vendor_id": "v", "consent_token": "c", "event_type": "tool_call_start"}
+    )
+    assert sink._report is not None
+    return sink._report.event
+
+
 @pytest.fixture(scope="module")
 def event_schema() -> dict:
     if not SCHEMA_PATH.exists():
@@ -198,7 +210,9 @@ def test_emitted_events_conform_to_shared_schema(event_schema: dict, tmp_path: P
     # The scenario runs without Console settings, so no event carries ``capture``.
     jsonschema.validate(_event_with_capture(), event_schema)
 
-    declared_types = set(event_schema["discriminator"]["mapping"]) - TYPES_NOT_SENT
+    jsonschema.validate(_client_report(), event_schema)
+
+    declared_types = set(event_schema["discriminator"]["mapping"]) - TYPES_NOT_IN_THE_SCENARIO
     seen_types = {e["event_type"] for e in events}
     assert seen_types == declared_types, (
         f"the scenario did not produce: {declared_types - seen_types}; "

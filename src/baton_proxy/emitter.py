@@ -34,6 +34,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from baton_proxy import USER_AGENT as _SDK_VERSION
+from baton_proxy._drops import PROCESS_DROPS
 from baton_proxy.config import Config
 from baton_proxy.identity import (
     PRINCIPAL_FORM_RAW,
@@ -281,6 +282,7 @@ class Emitter:
         # the queue between our get and put.
         self._enqueue_lock = threading.Lock()
         self._drop_count = 0
+        self._stopped = False
         # Sink set up in start(); None until then.
         self._sink: Sink | None = None
         # Source-side PII scrubber. Stateful — accumulates per-category
@@ -421,8 +423,11 @@ class Emitter:
         except queue.Full:
             # Drain thread is dead or wedged; nothing more we can do here.
             pass
-        self._thread.join(timeout=timeout)
+        thread = self._thread
+        thread.join(timeout=timeout)
+        self._stopped = True
         self._thread = None
+        self._count_left_behind(still_running=thread.is_alive())
         if self._sink is not None:
             self._sink.close()
             self._sink = None
@@ -900,8 +905,31 @@ class Emitter:
         # uuid). Defaults to the config's process-lifetime session for the
         # stdio-proxy path, which is 1-process-per-user, unless the calling
         # thread is inside ``bound_session``.
-        if not self._config.emission_enabled or self._thread is None:
+        if not self._config.emission_enabled:
             return
+        if self._thread is None:
+            if self._stopped:
+                PROCESS_DROPS.add("after_close")
+            return
+        try:
+            event = self._build(
+                event_type, payload, runtime_meta, session_id, principal, call_id, capture
+            )
+        except Exception:
+            PROCESS_DROPS.add("encode_failed")
+            raise
+        self._put(event)
+
+    def _build(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        runtime_meta: dict[str, Any] | None,
+        session_id: str | None,
+        principal: Principal | Organization | None,
+        call_id: str | None,
+        capture: Mapping[str, Any] | None,
+    ) -> _Event:
         session_id = session_id or getattr(self._bound, "session_id", None)
 
         principal_wire, organization_wire = _wire_caller(principal)
@@ -929,7 +957,7 @@ class Emitter:
             or _AGENT_RUNTIME
         )
 
-        event = _Event(
+        return _Event(
             event_id=str(uuid.uuid4()),
             event_type=event_type,
             session_id=session_id or self._config.session_id,
@@ -948,6 +976,7 @@ class Emitter:
             capture=dict(capture) if capture else None,
         )
 
+    def _put(self, event: _Event) -> None:
         with self._enqueue_lock:
             try:
                 self._queue.put_nowait(event)
@@ -956,19 +985,37 @@ class Emitter:
                 # is atomic w.r.t. other producers; without it a concurrent
                 # put_nowait could refill the slot between our get and put
                 # and silently drop the new event instead of the oldest.
-                self._drop_count += 1
                 try:
-                    self._queue.get_nowait()
+                    if self._queue.get_nowait() is not None:
+                        self._drop_count += 1
+                        PROCESS_DROPS.add("buffer_full")
                 except queue.Empty:
                     pass
                 try:
                     self._queue.put_nowait(event)
                 except queue.Full:
-                    pass
+                    self._drop_count += 1
+                    PROCESS_DROPS.add("buffer_full")
                 if self._drop_count % 100 == 1:
                     logger.warning(
                         "baton-proxy emitter queue full, dropped %d events", self._drop_count
                     )
+
+    def _count_left_behind(self, *, still_running: bool) -> None:
+        """What the queue still holds: events behind the sentinel, recorded
+        while ``stop()`` waited, or all a wedged thread did not reach. The sink
+        is gone after stop, so none of them would be delivered."""
+        unsent = 0
+        while True:
+            try:
+                if self._queue.get_nowait() is not None:
+                    unsent += 1
+            except queue.Empty:
+                break
+        PROCESS_DROPS.add("unsent_at_close", unsent)
+        if still_running:
+            with contextlib.suppress(queue.Full):
+                self._queue.put_nowait(None)
 
     def _drain(self) -> None:
         while True:
@@ -988,6 +1035,7 @@ class Emitter:
         try:
             self._sink.write(event.to_json())
         except Exception as e:  # noqa: BLE001 — fail-open at delivery boundary
+            PROCESS_DROPS.add("write_failed")
             logger.warning("baton-proxy emit %s -> %s: %s", event.event_type, type(e).__name__, e)
 
 
