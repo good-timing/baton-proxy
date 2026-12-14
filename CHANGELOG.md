@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **`listen` sends the server's surface snapshot once per listener, not once per session** (SPEC §11.4.2: once per `surface_hash` per install, among the last 256 sent). Every session of a listener shares one record of the snapshots sent, so an unchanged tool list is snapshotted, scrubbed and uploaded once; a new `server_overlay` still sends it again. A listing whose surface was already sent no longer copies the tool list. Only the session that first lists a surface carries its snapshot; a consumer finds any session's surface through its `tool_list_end`'s `surface_hash`. Before, each new session sent the whole surface again: for a server with a large tool list, a burst of sessions spent most of the listener's CPU on identical snapshots.
+
 ## [0.9.5] — 2026-12-10
 
 ### Added

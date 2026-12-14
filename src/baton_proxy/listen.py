@@ -50,6 +50,7 @@ from baton_proxy.overlay import Overlay, overlay_label
 from baton_proxy.proxy import (
     UPSTREAM_UNREACHABLE_ERROR_TYPE,
     MessageProcessor,
+    SentSnapshots,
     _bootstrap,
     client_action,
     no_response_error,
@@ -655,9 +656,17 @@ def run_listener(
     settings = template.settings
     # Each session's overlay is in its events' capture; the header says the Console decides.
     round_label = CONSOLE_ROUND if settings is not None else overlay_label(overlay)
+    sent_snapshots = SentSnapshots()
 
     def make_processor(session_id: str) -> MessageProcessor:
-        return MessageProcessor(emitter, injection, session_id, overlay=overlay, settings=settings)
+        return MessageProcessor(
+            emitter,
+            injection,
+            session_id,
+            overlay=overlay,
+            settings=settings,
+            sent_snapshots=sent_snapshots,
+        )
 
     origins = os.environ.get("BATON_LISTEN_ALLOWED_ORIGINS", "")
     try:

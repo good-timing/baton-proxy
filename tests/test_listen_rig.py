@@ -185,6 +185,16 @@ def test_parallel_cases_run_at_once_through_the_listener(rig):
     assert time.monotonic() - started < CASES * 0.6
 
 
+def test_parallel_cases_send_the_servers_surface_once(rig):
+    asyncio.run(_cases(rig["proxied"], args={GOAL: "1: rig"}))
+    _stop(rig["listener"])
+    events = [json.loads(line) for line in rig["events"].read_text().splitlines()]
+    listings = [e for e in events if e.get("event_type") == "tool_list_end"]
+    snapshots = [e for e in events if e.get("event_type") == "surface_snapshot"]
+    assert len(listings) == CASES
+    assert len(snapshots) == 1
+
+
 def test_a_call_in_flight_at_ctrl_c_is_on_disk_with_its_outcome(rig):
     async def interrupted() -> str:
         task = asyncio.ensure_future(_case(rig["proxied"], 0, "slow", {"seconds": 2, GOAL: "1"}))

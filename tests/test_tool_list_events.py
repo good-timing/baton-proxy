@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from baton_proxy import proxy
-from baton_proxy.proxy import ANNOTATE_TOOL_NAME, MessageProcessor, _Injection
+from baton_proxy.proxy import ANNOTATE_TOOL_NAME, MessageProcessor, SentSnapshots, _Injection
 
 
 class _RecordingEmitter:
@@ -190,6 +190,48 @@ def test_two_listings_at_once_send_one_snapshot_before_either_end() -> None:
     started = time.monotonic()
     proc.handle_client_message(_list_request(4))
     assert time.monotonic() - started < 1, "a client request waited on the snapshot"
+    release.set()
+    for thread in (first, second):
+        thread.join(5)
+        assert not thread.is_alive()
+
+    assert errors == []
+    order = [name for name, _ in emitter.calls if name in ("surface_snapshot", "tool_list_end")]
+    assert order == ["surface_snapshot", "tool_list_end", "tool_list_end"]
+    snapshot, *ends = emitter.of("surface_snapshot", "tool_list_end")
+    assert [end["surface_hash"] for end in ends] == [snapshot["surface_hash"]] * 2
+
+
+def test_two_sessions_listing_at_once_send_one_snapshot_before_either_end() -> None:
+    emitter, sent = _RecordingEmitter(), SentSnapshots()
+    injection = _Injection.create(None, intent_param_mode="required")
+    sessions = [
+        MessageProcessor(emitter, injection, f"s{n}", sent_snapshots=sent)  # type: ignore[arg-type]
+        for n in range(2)
+    ]
+    enqueue = emitter.enqueue_surface_snapshot
+    sending, release = threading.Event(), threading.Event()
+    errors: list[BaseException] = []
+
+    def slow_send(**kwargs: Any) -> None:
+        sending.set()
+        release.wait(5)
+        enqueue(**kwargs)
+
+    def list_tools(proc: MessageProcessor) -> None:
+        try:
+            _list(proc, 2, {"tools": _tools("search")})
+        except BaseException as error:
+            errors.append(error)
+
+    emitter.enqueue_surface_snapshot = slow_send  # type: ignore[attr-defined]
+    first = threading.Thread(target=list_tools, args=(sessions[0],))
+    second = threading.Thread(target=list_tools, args=(sessions[1],))
+    first.start()
+    assert sending.wait(5)
+    second.start()
+    second.join(0.2)
+    assert second.is_alive()
     release.set()
     for thread in (first, second):
         thread.join(5)

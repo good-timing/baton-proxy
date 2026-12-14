@@ -20,9 +20,12 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import pytest
+
 from baton_proxy.proxy import (
     USER_GOAL_PARAM_NAME,
     MessageProcessor,
+    SentSnapshots,
     _Injection,
     _surface_hash,
 )
@@ -202,6 +205,68 @@ def test_changed_surface_reemits_with_new_hash() -> None:
     assert snaps[0]["surface_hash"] != snaps[1]["surface_hash"]
 
 
+def _session(emitter: _FakeEmitter, n: int, sent: SentSnapshots | None) -> MessageProcessor:
+    injection = _Injection.create(None, intent_param_mode="optional")
+    return MessageProcessor(emitter, injection, f"session-{n}", sent_snapshots=sent)  # type: ignore[arg-type]
+
+
+def test_sessions_sharing_a_record_send_an_unchanged_surface_once() -> None:
+    emitter, sent = _FakeEmitter(), SentSnapshots()
+    for n in range(3):
+        proc = _session(emitter, n, sent)
+        proc.handle_server_message(_initialize_response())
+        _drive_list(proc, [_tool("alpha")], msg_id=2)
+    assert len(emitter.snapshots()) == 1
+
+
+def test_sessions_with_their_own_records_each_send_the_surface() -> None:
+    emitter = _FakeEmitter()
+    for n in range(3):
+        proc = _session(emitter, n, None)
+        proc.handle_server_message(_initialize_response())
+        _drive_list(proc, [_tool("alpha")], msg_id=2)
+    assert len(emitter.snapshots()) == 3
+
+
+def test_a_record_sends_a_hash_again_when_its_server_overlay_changes() -> None:
+    sent, calls = SentSnapshots(), []
+    for overlay in ("ov_a", "ov_a", "ov_b", "ov_b", "ov_a", None):
+        sent.send_once("sha256:x", overlay, lambda o=overlay: calls.append(o))
+    assert calls == ["ov_a", "ov_b", "ov_a", None]
+
+
+def test_a_record_sends_again_a_hash_that_fell_out_of_the_last_256() -> None:
+    sent, calls = SentSnapshots(), []
+    for n in range(257):
+        sent.send_once(f"sha256:{n}", None, lambda n=n: calls.append(n))
+    sent.send_once("sha256:256", None, lambda: calls.append("kept"))
+    sent.send_once("sha256:0", None, lambda: calls.append("dropped"))
+    assert calls[257:] == ["dropped"]
+
+
+def test_a_hash_sent_again_counts_as_newest_among_the_256() -> None:
+    sent, calls = SentSnapshots(), []
+    for n in range(256):
+        sent.send_once(f"sha256:{n}", None, lambda: None)
+    sent.send_once("sha256:0", "ov_b", lambda: calls.append("resent"))
+    sent.send_once("sha256:256", None, lambda: None)
+    sent.send_once("sha256:0", "ov_b", lambda: calls.append("kept"))
+    sent.send_once("sha256:1", None, lambda: calls.append("dropped"))
+    assert calls == ["resent", "dropped"]
+
+
+def test_a_failed_send_is_not_recorded() -> None:
+    sent, calls = SentSnapshots(), []
+
+    def fail() -> None:
+        raise RuntimeError("queue full")
+
+    with pytest.raises(RuntimeError):
+        sent.send_once("sha256:x", None, fail)
+    sent.send_once("sha256:x", None, lambda: calls.append("sent"))
+    assert calls == ["sent"]
+
+
 def test_hash_is_key_order_independent() -> None:
     a = {"server_info": {"name": "s"}, "capabilities": None, "instructions": None, "tools": []}
     b = {"tools": [], "instructions": None, "capabilities": None, "server_info": {"name": "s"}}
@@ -245,7 +310,7 @@ def test_error_response_forgets_tracked_id() -> None:
     # The id was consumed by the error; a later same-id response can't snapshot.
     proc.handle_server_message(_list_response([_tool("alpha")], msg_id=2))
     assert emitter.snapshots() == []
-    with proc._surface_lock:
+    with proc._toollist_lock:
         assert 2 not in proc._toollist_ids
 
 
@@ -255,7 +320,7 @@ def test_tracking_dict_bounded() -> None:
 
     for i in range(MAX_PENDING_TOOLLISTS + 10):
         proc.handle_client_message(_list_request(msg_id=1000 + i))
-    with proc._surface_lock:
+    with proc._toollist_lock:
         assert len(proc._toollist_ids) == MAX_PENDING_TOOLLISTS
         assert 1000 not in proc._toollist_ids  # oldest evicted
 

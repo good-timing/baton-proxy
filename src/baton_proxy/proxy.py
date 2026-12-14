@@ -41,7 +41,7 @@ import sys
 import threading
 import uuid
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -116,6 +116,29 @@ def _surface_hash(surface: Mapping[str, Any]) -> str:
     """
     canonical = json.dumps(surface, sort_keys=True, separators=(",", ":"), default=str)
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class SentSnapshots:
+    """The surface hashes sent a snapshot for, each with the server overlay it went
+    with, among the last 256 sent (SPEC §11.4.2). A listener's sessions share one."""
+
+    LIMIT = 256
+
+    def __init__(self) -> None:
+        self._sent: OrderedDict[str, str | None] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def send_once(self, digest: str, server_overlay: str | None, send: Callable[[], None]) -> None:
+        # Held through send(), so no listing names a snapshot not yet enqueued:
+        # test_two_sessions_listing_at_once_send_one_snapshot_before_either_end.
+        with self._lock:
+            if digest in self._sent and self._sent[digest] == server_overlay:
+                return
+            send()
+            self._sent[digest] = server_overlay
+            self._sent.move_to_end(digest)
+            if len(self._sent) > self.LIMIT:
+                self._sent.popitem(last=False)
 
 
 def _build_injected_tool(tool_name: str) -> dict[str, Any]:
@@ -745,6 +768,7 @@ class MessageProcessor:
         session_id: str,
         overlay: Overlay | None = None,
         settings: HeldSettings | None = None,
+        sent_snapshots: SentSnapshots | None = None,
     ) -> None:
         if overlay is not None and settings is not None:
             raise ValueError("an overlay file and Console settings cannot both apply")
@@ -787,11 +811,7 @@ class MessageProcessor:
         # when tracking a listing failed. The value says whether it was a first page.
         self._toollist_ids: dict[Any, bool] = {}
         self._toollist_lock = threading.Lock()
-        # Hashes already emitted under the last server overlay sent: a lazy
-        # re-list of an unchanged surface must not re-emit, and a changed one does.
-        self._emitted_surface_hashes: set[str] = set()
-        self._snapshot_server_overlay: str | None = None
-        self._surface_lock = threading.Lock()
+        self._sent_snapshots = sent_snapshots if sent_snapshots is not None else SentSnapshots()
 
     @property
     def overlay(self) -> Overlay | None:
@@ -1215,8 +1235,8 @@ class MessageProcessor:
 
         initialize responses stash serverInfo/capabilities/instructions;
         a COMPLETE first-page tools/list response (tracked id, no nextCursor)
-        emits one ``surface_snapshot`` event, deduped on the surface hash
-        until the server overlay changes. Multi-page surfaces are skipped — a
+        emits one ``surface_snapshot`` event unless ``SentSnapshots`` already sent
+        this hash with the same server overlay. Multi-page surfaces are skipped — a
         partial page must never masquerade as the surface. Fail-open: any
         error is logged and the message flows on untouched.
 
@@ -1251,7 +1271,7 @@ class MessageProcessor:
                 "server_info": meta.get("server_info"),
                 "capabilities": meta.get("capabilities"),
                 "instructions": meta.get("instructions"),
-                "tools": copy.deepcopy(tools),
+                "tools": tools,
             }
             digest = _surface_hash(surface)
             server_overlay = self._server_overlay.id if self._server_overlay is not None else None
@@ -1272,24 +1292,18 @@ class MessageProcessor:
                     "hash": self._overlay.hash,
                     "unmatched_targets": self._overlay.unmatched(),
                 }
-            with self._surface_lock:
-                # Not in the hash, so a new server overlay sends the surface again (SPEC §11.4.2).
-                if server_overlay != self._snapshot_server_overlay:
-                    self._emitted_surface_hashes.clear()
-                    self._snapshot_server_overlay = server_overlay
-                if digest in self._emitted_surface_hashes:
-                    return digest
+
+            def send() -> None:
                 self._emitter.enqueue_surface_snapshot(
                     surface_hash=digest,
                     server_info=surface["server_info"],
                     capabilities=surface["capabilities"],
                     instructions=surface["instructions"],
-                    tools=surface["tools"],
+                    tools=copy.deepcopy(tools),
                     seam_augmentations=augmentations,
                 )
-                # One lock from check to mark, so a listing never names a snapshot
-                # not yet enqueued: ``test_two_listings_at_once_send_one_snapshot_before_either_end``.
-                self._emitted_surface_hashes.add(digest)
+
+            self._sent_snapshots.send_once(digest, server_overlay, send)
             return digest
         except Exception:
             logger.exception("baton-proxy: surface snapshot capture failed")

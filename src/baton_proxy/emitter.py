@@ -487,10 +487,9 @@ class Emitter:
         seam_augmentations: dict[str, Any],
         session_id: str | None = None,
     ) -> None:
-        # The vendor-true surface (pre-injection), emitted at most once per
-        # hash per session — see MessageProcessor._capture_surface for the
-        # trigger/dedupe rules. `seam_augmentations` records the as-served
-        # delta Baton added, so a consumer can render both layers.
+        # The vendor-true surface (pre-injection); SentSnapshots decides when it
+        # is sent. `seam_augmentations` records the as-served delta Baton added,
+        # so a consumer can render both layers.
         self._enqueue(
             event_type="surface_snapshot",
             payload={
